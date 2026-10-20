@@ -1,0 +1,11 @@
+# Copyright (c) Arduino s.r.l. and/or its affiliated companies
+# SPDX-License-Identifier: Apache-2.0
+
+if BOARD_ARDUINO_NANO_XL_LINK
+
+source "boards/common/usb/Kconfig.cdc_acm_serial.defconfig"
+
+configdefault USE_DT_CODE_PARTITION
+	default y
+
+endif # BOARD_ARDUINO_NANO_XL_LINK
