@@ -528,6 +528,22 @@ static int st7701_init(const struct device *dev)
 		k_msleep(100);
 	}
 
+	/* Backlight stays off until blanking is turned off. The pin must be configured as an
+	 * output, gpio_pin_set_dt() alone leaves it as an input on most GPIO controllers.
+	 */
+	if (cfg->backlight.port) {
+		if (!gpio_is_ready_dt(&cfg->backlight)) {
+			LOG_ERR("Backlight GPIO device is not ready!");
+			return -ENODEV;
+		}
+
+		ret = gpio_pin_configure_dt(&cfg->backlight, GPIO_OUTPUT_INACTIVE);
+		if (ret < 0) {
+			LOG_ERR("Backlight GPIO configuration failed! (%d)", ret);
+			return ret;
+		}
+	}
+
 	/* store x/y resolution & rotation */
 	if (cfg->rotation == 0) {
 		data->xres = cfg->width;
