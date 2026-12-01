@@ -190,7 +190,8 @@ extern "C" {
 #define MIC_CCTRL_DEFAULT	0x0
 
 #define MIC_BIAS_ADDR		(struct reg_addr){1, 46}
-#define MICBIAS_DEFAULT		(BIT(3) | BIT(1))
+#define MICBIAS_DEFAULT		(BIT(3) | BIT(1)) /* 2.5 V */
+#define MICBIAS_2V0		(BIT(3) | BIT(0))
 
 #define MIC_PGA_ADDR		(struct reg_addr){1, 47} /* Missing in datasheet */
 #define MIC_PGA_VOL_DEFAULT	0x0 /* 0.5 dB/bit, max volume: 59.5 dB */

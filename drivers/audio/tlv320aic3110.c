@@ -425,7 +425,15 @@ static void codec_configure_input(const struct device *dev)
 	/* power up ADC channel */
 	codec_write_reg(dev, MIC_ADC_CTRL_ADDR, MIC_ADC_POWERUP);
 
-	/* set microphone bias - THIS SHOULD BE FIXED*/
+	/*
+	 * Set the microphone bias. Writing 2.5 V straight away reads back fine but leaves
+	 * the bias output weak (the mic signal is ~40 dB down), and so does switching it
+	 * off and on again. Holding 2.0 V for a while first makes the bias come up, and
+	 * moving to 2.5 V afterwards keeps it up. A back-to-back 2.0 V/2.5 V write is not
+	 * enough; 100 ms is.
+	 */
+	codec_write_reg(dev, MIC_BIAS_ADDR, MICBIAS_2V0);
+	k_msleep(100);
 	codec_write_reg(dev, MIC_BIAS_ADDR, MICBIAS_DEFAULT);
 
 	/* unmute microphone input */
