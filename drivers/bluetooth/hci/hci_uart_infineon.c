@@ -69,10 +69,10 @@ extern const int brcm_patch_ram_length;
 #define BT_HCI_VND_OP_UPDATE_BAUDRATE           BT_OP(BT_OGF_VS, BT_HCI_CMD_UPDATE_BAUDRATE)
 #define BT_HCI_VND_OP_WRITE_PCM_INT_PARAM       BT_OP(BT_OGF_VS, BT_HCI_CMD_WRITE_PCM_INT_PARAM)
 
+#if CONFIG_BT_HCI_HOST
+
 /* One command at a time, sized for the longest one: a block of the firmware image */
 BT_HCI_PKT_CMD_DEFINE_STATIC(vnd_cmd, UINT8_MAX);
-
-#if CONFIG_BT_HCI_HOST
 
 static int bt_hci_uart_set_baudrate(const struct device *bt_uart_dev, uint32_t baudrate)
 {
@@ -191,7 +191,6 @@ static int bt_firmware_download(struct bt_hci_lockstep *ls, const uint8_t *firmw
 	LOG_DBG("Fw downloading complete");
 	return 0;
 }
-#endif
 
 static int bt_update_sco_route(struct bt_hci_lockstep *ls)
 {
@@ -203,14 +202,11 @@ static int bt_update_sco_route(struct bt_hci_lockstep *ls)
 	/* Send write pcm internal params command. */
 	return bt_hci_lockstep_cmd_send_sync(ls, BT_HCI_VND_OP_WRITE_PCM_INT_PARAM, &vnd_cmd, NULL);
 }
+#endif /* CONFIG_BT_HCI_HOST */
 
 int bt_h4_vnd_open(const struct device *dev, const struct device *uart, struct bt_hci_lockstep *ls)
 {
 	int err;
-	const bt_addr_t *public_addr;
-	uint32_t default_uart_speed = DT_PROP(DT_INST_BUS(0), current_speed);
-	uint32_t hci_operation_speed = DT_INST_PROP_OR(0, hci_operation_speed, default_uart_speed);
-	uint32_t fw_download_speed = DT_INST_PROP_OR(0, fw_download_speed, default_uart_speed);
 
 	/* Check BT Uart instance */
 	if (!device_is_ready(uart)) {
@@ -249,6 +245,10 @@ int bt_h4_vnd_open(const struct device *dev, const struct device *uart, struct b
 	(void)k_msleep(BT_POWER_ON_SETTLING_TIME_MS);
 
 #if CONFIG_BT_HCI_HOST
+	const bt_addr_t *public_addr;
+	uint32_t default_uart_speed = DT_PROP(DT_INST_BUS(0), current_speed);
+	uint32_t hci_operation_speed = DT_INST_PROP_OR(0, hci_operation_speed, default_uart_speed);
+	uint32_t fw_download_speed = DT_INST_PROP_OR(0, fw_download_speed, default_uart_speed);
 
 	/* Newer controllers like CYW555xx require Download mode for firmware upload.
 	 * In Download mode, the baudrate cannot be changed without the Minidriver.
