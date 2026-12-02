@@ -549,7 +549,7 @@ static int rp2040_pdm_read(const struct device *dev, uint8_t stream,
 	return 0;
 }
 
-static const struct _dmic_ops rp2040_pdm_ops = {
+static DEVICE_API(dmic, rp2040_pdm_ops) = {
 	.configure = rp2040_pdm_configure,
 	.trigger   = rp2040_pdm_trigger,
 	.read      = rp2040_pdm_read,
