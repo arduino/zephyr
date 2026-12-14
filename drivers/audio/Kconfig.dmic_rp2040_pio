@@ -5,8 +5,10 @@ config AUDIO_DMIC_RPI_PICO_PIO
 	bool "RP2040 PIO-based PDM DMIC driver"
 	default y
 	depends on DT_HAS_RASPBERRYPI_RP2040_PDM_ENABLED
+	depends on PIO_RPI_PICO
 	select PICOSDK_USE_PIO
-	select PICOSDK_USE_DMA
+	select PINCTRL
+	select DMA
 	help
 	  Enable the RP2040 PIO + DMA PDM capture driver. Uses a PIO state
 	  machine to generate the PDM clock and sample data, DMA to transfer

@@ -5,10 +5,12 @@
  *
  * RP2040 PIO-based DMIC driver.
  *
- *   - PIO state machine generates PDM clock and samples bits into RX FIFO
- *   - DMA transfers raw PDM bits from PIO RX FIFO to a ping-pong buffer
- *   - DMA completion ISR (DMA_IRQ_0) runs the PDM decimation filter
- *   - Resulting PCM blocks are posted to a k_msgq for dmic_read() callers
+ *   - A PIO state machine (allocated from the parent PIO device) generates
+ *     the PDM clock and samples DIN into its RX FIFO
+ *   - A DMA channel (Zephyr DMA API) moves raw PDM bits into a ping-pong
+ *     buffer; the completion callback re-arms it on the other buffer
+ *   - The callback runs the PDM decimation filter and posts completed PCM
+ *     blocks to a k_msgq for dmic_read() callers
  */
 
 #define DT_DRV_COMPAT raspberrypi_rp2040_pdm
@@ -16,14 +18,16 @@
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/audio/dmic.h>
-#include <zephyr/irq.h>
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/dma.h>
+#include <zephyr/drivers/pinctrl.h>
+#include <zephyr/drivers/misc/pio_rpi_pico/pio_rpi_pico.h>
+#include <zephyr/dt-bindings/dma/rpi-pico-dma-common.h>
+#include <zephyr/logging/log.h>
 
 #include <hardware/pio.h>
-#include <hardware/dma.h>
-#include <hardware/clocks.h>
-#include <hardware/regs/intctrl.h> /* DMA_IRQ_0 = 11 */
 
-#include "dmic_rp2040_pio.pio.h"
+LOG_MODULE_REGISTER(dmic_rp2040_pio, CONFIG_AUDIO_DMIC_LOG_LEVEL);
 
 /* RAW_BUFFER_SIZE must be a multiple of (decimation / 8).
  * For decimation=128: multiple of 16; for decimation=64: multiple of 8.
@@ -31,6 +35,36 @@
  */
 #define RAW_BUFFER_SIZE  512
 #define QUEUE_DEPTH      4
+
+/* Mic startup noise: PCM muted for this long after trigger START */
+#define STARTUP_MUTE_MS  20
+
+/* Filter output scale: with volume == MaxVolume the gain is
+ * filterGain * 32768 / sub_const for every decimation. A MaxVolume of 1
+ * truncates pdm_filter_div_const to 0 (clamped to 1) at decimation 64,
+ * making the gain property ineffective.
+ */
+#define PDM_FILTER_MAX_VOLUME 64
+
+/* The filter tables below are shared, file-scope state: a single instance only. */
+BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1,
+	     "only one raspberrypi,rp2040-pdm instance is supported");
+
+/* --- PIO program -------------------------------------------------------------
+ *
+ * Ported from ArduinoCore-mbed pdm.pio. Two instructions per PDM clock period:
+ *
+ * .program pdm_pio
+ * .side_set 1
+ * .wrap_target
+ *     push iffull noblock  side 1   ; clk high, push 8-bit word when full
+ *     in   pins, 1         side 0   ; clk low,  sample one bit from DIN
+ * .wrap
+ */
+RPI_PICO_PIO_DEFINE_PROGRAM(pdm_pio, 0, 1,
+	0x9040, /* 0: push iffull noblock  side 1 */
+	0x4001  /* 1: in   pins, 1         side 0 */
+);
 
 /* --- PDM to PCM decimation filter ---------------------------------------
  *
@@ -268,92 +302,165 @@ static void pdm_filter_decimate_128(const uint8_t *data, int16_t *data_out, uint
 }
 
 struct rp2040_pdm_config {
+	const struct device *piodev;
+	const struct pinctrl_dev_config *pcfg;
+	const struct device *clk_dev;
+	clock_control_subsys_t clk_id;
+	const struct device *dma_dev;
+	uint32_t dma_channel;
 	uint8_t clk_pin;
 	uint8_t din_pin;
-	uint8_t pio_num;
-	int     gain;
+	uint16_t gain;
 };
 
 struct rp2040_pdm_data {
+	const struct device *dev;
+
 	/* PIO */
-	PIO  pio;
-	uint sm;
+	PIO pio;
+	size_t sm;
 	uint pio_offset;
 
 	/* DMA */
-	int  dma_ch;
+	struct dma_config dma_cfg;
+	struct dma_block_config dma_blk;
 
 	/* Raw PDM ping-pong buffers */
 	uint8_t raw_buf[2][RAW_BUFFER_SIZE];
-	volatile int raw_buf_idx;
+	int raw_buf_idx; /* buffer the DMA is currently filling */
 
 	/* PDM decimation filter state */
 	struct pdm_filter_state filter;
-	int cut_frames;  /* PCM blocks to mute at startup */
+	int cut_frames;  /* PCM chunks still to mute */
 
 	/* DMIC API contract: caller provides these in configure() */
 	struct k_mem_slab *mem_slab;
 	uint32_t block_size;
+
+	/* PCM block being filled, one chunk per raw buffer */
+	void *cur_block;
+	uint32_t cur_offset;
+	uint32_t chunk_size;
+	int mute_chunks; /* chunks muted after START (STARTUP_MUTE_MS) */
 
 	/* Queue of completed PCM blocks returned by dmic_read() */
 	struct k_msgq rx_queue;
 	void *rx_queue_buf[QUEUE_DEPTH];
 
 	bool configured;
-	bool running;
+	volatile bool running;
 };
 
-/* --- ISR ------------------------------------------------------------------ */
+/* --- Capture path ------------------------------------------------------------ */
 
-static void rp2040_pdm_dma_isr(const void *arg)
+/* Decimate one raw buffer into the current PCM block; post the block when full */
+static void rp2040_pdm_process(struct rp2040_pdm_data *data, const uint8_t *raw)
 {
-	const struct device *dev = (const struct device *)arg;
-	struct rp2040_pdm_data *data = dev->data;
-
-	/* Acknowledge DMA_IRQ_0 for our channel */
-	if (!(dma_hw->ints0 & (1u << data->dma_ch))) {
-		return; /* Not our channel - spurious or shared IRQ */
-	}
-	dma_hw->ints0 = 1u << data->dma_ch;
-
-	/* Restart DMA to the alternate buffer before processing.
-	 * Must reload TRANS_COUNT explicitly - after completion it is 0.
-	 */
-	int shadow = data->raw_buf_idx ^ 1;
-
-	dma_channel_set_trans_count(data->dma_ch, RAW_BUFFER_SIZE, false);
-	dma_channel_set_write_addr(data->dma_ch, data->raw_buf[shadow], true);
-
-	/* Allocate a PCM block from the caller-supplied slab */
-	void *pcm_buf;
-
-	if (k_mem_slab_alloc(data->mem_slab, &pcm_buf, K_NO_WAIT) != 0) {
-		/* Drop frame if no buffer available */
-		data->raw_buf_idx = shadow;
-		return;
+	if (data->cur_block == NULL) {
+		if (k_mem_slab_alloc(data->mem_slab, &data->cur_block, K_NO_WAIT) != 0) {
+			/* Drop this chunk if no buffer available */
+			data->cur_block = NULL;
+			return;
+		}
+		data->cur_offset = 0;
 	}
 
-	/* Decimate raw PDM bits into PCM samples */
-	int16_t *dst = (int16_t *)pcm_buf;
+	int16_t *dst = (int16_t *)((uint8_t *)data->cur_block + data->cur_offset);
+	uint16_t volume = data->filter.MaxVolume;
 
 	if (data->filter.Decimation == 128) {
-		pdm_filter_decimate_128(data->raw_buf[data->raw_buf_idx], dst, 1, &data->filter);
+		pdm_filter_decimate_128(raw, dst, volume, &data->filter);
 	} else {
-		pdm_filter_decimate_64(data->raw_buf[data->raw_buf_idx], dst, 1, &data->filter);
+		pdm_filter_decimate_64(raw, dst, volume, &data->filter);
 	}
 
-	/* Mute the first few frames (mic startup noise) */
+	/* Mute the first chunks (mic startup noise) */
 	if (data->cut_frames > 0) {
-		memset(pcm_buf, 0, data->block_size);
+		memset(dst, 0, data->chunk_size);
 		data->cut_frames--;
 	}
 
-	data->raw_buf_idx = shadow;
-
-	/* Post to queue; drop if full */
-	if (k_msgq_put(&data->rx_queue, &pcm_buf, K_NO_WAIT) != 0) {
-		k_mem_slab_free(data->mem_slab, pcm_buf);
+	data->cur_offset += data->chunk_size;
+	if (data->cur_offset < data->block_size) {
+		return;
 	}
+
+	/* Block complete: post to queue, drop if full */
+	if (k_msgq_put(&data->rx_queue, &data->cur_block, K_NO_WAIT) != 0) {
+		k_mem_slab_free(data->mem_slab, data->cur_block);
+	}
+	data->cur_block = NULL;
+}
+
+static void rp2040_pdm_dma_cb(const struct device *dma_dev, void *arg, uint32_t channel,
+			      int status)
+{
+	struct rp2040_pdm_data *data = arg;
+
+	if (!data->running) {
+		return;
+	}
+
+	if (status < 0) {
+		LOG_ERR("DMA error %d, capture stopped", status);
+		data->running = false;
+		return;
+	}
+
+	/* Re-arm on the other buffer before processing the one just filled */
+	int done = data->raw_buf_idx;
+	int next = done ^ 1;
+	int ret = dma_reload(dma_dev, channel, (uint32_t)&data->pio->rxf[data->sm],
+			     (uint32_t)data->raw_buf[next], RAW_BUFFER_SIZE);
+
+	if (ret < 0) {
+		LOG_ERR("DMA reload failed %d, capture stopped", ret);
+		data->running = false;
+		return;
+	}
+	data->raw_buf_idx = next;
+
+	rp2040_pdm_process(data, data->raw_buf[done]);
+}
+
+/* Free the partial and all queued PCM blocks. Capture must be stopped. */
+static void rp2040_pdm_flush(struct rp2040_pdm_data *data)
+{
+	void *block;
+
+	if (data->cur_block != NULL) {
+		k_mem_slab_free(data->mem_slab, data->cur_block);
+		data->cur_block = NULL;
+	}
+	while (k_msgq_get(&data->rx_queue, &block, K_NO_WAIT) == 0) {
+		k_mem_slab_free(data->mem_slab, block);
+	}
+}
+
+/* Program the (disabled) state machine for the given clock divider */
+static void rp2040_pdm_sm_init(const struct rp2040_pdm_config *cfg,
+			       struct rp2040_pdm_data *data, float clk_div)
+{
+	pio_sm_config c = pio_get_default_sm_config();
+
+	sm_config_set_wrap(&c, data->pio_offset + RPI_PICO_PIO_GET_WRAP_TARGET(pdm_pio),
+			   data->pio_offset + RPI_PICO_PIO_GET_WRAP(pdm_pio));
+	/* Side-set drives the clock pin, IN reads from the DIN pin */
+	sm_config_set_sideset(&c, 1, false, false);
+	sm_config_set_sideset_pins(&c, cfg->clk_pin);
+	sm_config_set_in_pins(&c, cfg->din_pin);
+	/* Shift left, no autopush, push threshold = 8 bits */
+	sm_config_set_in_shift(&c, false, false, 8);
+	/* RX only: 8-deep FIFO gives the DMA re-arm more slack */
+	sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+	sm_config_set_clkdiv(&c, clk_div);
+
+	pio_sm_set_consecutive_pindirs(data->pio, data->sm, cfg->din_pin, 1, false);
+	pio_sm_set_consecutive_pindirs(data->pio, data->sm, cfg->clk_pin, 1, true);
+	pio_sm_set_pins_with_mask(data->pio, data->sm, 0, BIT(cfg->clk_pin));
+
+	/* Leaves the state machine disabled; trigger START enables it */
+	pio_sm_init(data->pio, data->sm, data->pio_offset, &c);
 }
 
 /* --- Driver ops ------------------------------------------------------------- */
@@ -362,6 +469,12 @@ static int rp2040_pdm_configure(const struct device *dev, struct dmic_cfg *cfg)
 {
 	const struct rp2040_pdm_config *hw = dev->config;
 	struct rp2040_pdm_data *data = dev->data;
+	uint32_t sys_clk_hz;
+	int ret;
+
+	if (data->running) {
+		return -EBUSY;
+	}
 
 	if (cfg->channel.req_num_streams < 1 ||
 	    cfg->streams[0].pcm_width != 16) {
@@ -377,11 +490,11 @@ static int rp2040_pdm_configure(const struct device *dev, struct dmic_cfg *cfg)
 	uint32_t min_clk = cfg->io.min_pdm_clk_freq ? cfg->io.min_pdm_clk_freq : 1200000U;
 	uint32_t max_clk = cfg->io.max_pdm_clk_freq ? cfg->io.max_pdm_clk_freq : 3250000U;
 
-	/* PDM clock = sample_rate x decimation x 2: prefer 128, fall back to 64 */
+	/* PDM clock = sample_rate x decimation: prefer 128, fall back to 64 */
 	int decimation = 0;
 
 	for (int d = 128; d >= 64; d /= 2) {
-		uint64_t clk = (uint64_t)sample_rate * d * 2U;
+		uint64_t clk = (uint64_t)sample_rate * (uint32_t)d;
 
 		if (clk >= min_clk && clk <= max_clk) {
 			decimation = d;
@@ -392,140 +505,161 @@ static int rp2040_pdm_configure(const struct device *dev, struct dmic_cfg *cfg)
 		return -EINVAL;
 	}
 
-	int raw_buf_len = RAW_BUFFER_SIZE / (decimation / 8);
-	int pcm_samples = raw_buf_len;
-	uint32_t expected_block_size = (uint32_t)pcm_samples * sizeof(int16_t);
+	/* One raw buffer decimates to a fixed number of PCM samples (a chunk);
+	 * a PCM block is filled from one or more consecutive chunks.
+	 */
+	int pcm_samples = RAW_BUFFER_SIZE / (decimation / 8);
+	uint32_t chunk_size = (uint32_t)pcm_samples * sizeof(int16_t);
+	uint32_t block_size = cfg->streams[0].block_size;
 
-	/* The decimation filter output size is fixed by the raw buffer */
-	if (cfg->streams[0].block_size != expected_block_size) {
+	if (block_size == 0U || (block_size % chunk_size) != 0U) {
 		return -EINVAL;
 	}
 
-	/* Release resources from a previous configure() */
-	if (data->configured) {
-		pio_sm_set_enabled(data->pio, data->sm, false);
-		pio_sm_unclaim(data->pio, data->sm);
-		pio_remove_program(data->pio, &pdm_pio_program, data->pio_offset);
-		dma_channel_unclaim(data->dma_ch);
-		data->configured = false;
+	ret = clock_control_get_rate(hw->clk_dev, hw->clk_id, &sys_clk_hz);
+	if (ret < 0) {
+		return ret;
 	}
 
+	/* Return blocks still queued to the slab they came from */
+	rp2040_pdm_flush(data);
+
 	/* Store parameters for trigger/read */
-	data->mem_slab  = cfg->streams[0].mem_slab;
-	data->block_size = expected_block_size;
+	data->mem_slab   = cfg->streams[0].mem_slab;
+	data->block_size = block_size;
+	data->chunk_size = chunk_size;
+	data->mute_chunks = (int)((sample_rate * STARTUP_MUTE_MS / 1000U) / (uint32_t)pcm_samples);
 	cfg->channel.act_num_chan = 1;
 	cfg->channel.act_num_streams = 1;
 
 	/* Initialise the decimation filter (mbed-compatible defaults). */
-	data->filter.Fs         = sample_rate;
-	data->filter.MaxVolume  = 1;
-	data->filter.nSamples   = pcm_samples;
-	data->filter.LP_HZ      = sample_rate / 2;
-	data->filter.HP_HZ      = 10;
-	data->filter.Decimation = decimation;
+	data->filter.Fs         = (uint16_t)sample_rate;
+	data->filter.MaxVolume  = PDM_FILTER_MAX_VOLUME;
+	data->filter.nSamples   = (unsigned int)pcm_samples;
+	data->filter.LP_HZ      = (float)sample_rate / 2.0f;
+	data->filter.HP_HZ      = 10.0f;
+	data->filter.Decimation = (uint8_t)decimation;
 	data->filter.filterGain = hw->gain;
 	pdm_filter_init(&data->filter);
 
-	/* Select PIO block */
-	data->pio = (hw->pio_num == 0) ? pio0 : pio1;
-
-	/* Add PIO program */
-	if (!pio_can_add_program(data->pio, &pdm_pio_program)) {
-		return -ENODEV;
-	}
-	data->pio_offset = pio_add_program(data->pio, &pdm_pio_program);
-
-	/* Claim a free state machine */
-	int sm = pio_claim_unused_sm(data->pio, false);
-
-	if (sm < 0) {
-		pio_remove_program(data->pio, &pdm_pio_program, data->pio_offset);
-		return -EBUSY;
-	}
-	data->sm = (uint)sm;
-
-	/* Compute clock divider: sys_clk / (sample_rate x decimation x 2).
-	 * Note: pico-sdk's clock_get_hz(clk_sys) returns 0 because Zephyr's
-	 * clock_control driver bring up the PLLs but never populates pico-sdk's
-	 * internal configured_freq[] table. Read the rate from devicetree.
+	/* The PIO program takes two instructions per PDM clock period, so the
+	 * state machine runs at sample_rate x decimation x 2.
 	 */
-	const uint32_t sys_clk_hz =
-		DT_PROP(DT_NODELABEL(clk_sys), clock_frequency);
 	float clk_div = (float)sys_clk_hz /
-			(float)(sample_rate * (uint32_t)decimation * 2u);
-	pdm_pio_program_init(data->pio, data->sm, data->pio_offset,
-			     hw->clk_pin, hw->din_pin, clk_div);
+			(float)(sample_rate * (uint32_t)decimation * 2U);
 
-	/* Claim DMA channel */
-	data->dma_ch = dma_claim_unused_channel(true);
+	pio_sm_set_enabled(data->pio, data->sm, false);
+	rp2040_pdm_sm_init(hw, data, clk_div);
 
 	data->configured = true;
 	return 0;
+}
+
+static int rp2040_pdm_start(const struct device *dev)
+{
+	const struct rp2040_pdm_config *hw = dev->config;
+	struct rp2040_pdm_data *data = dev->data;
+	struct dma_config *dcfg = &data->dma_cfg;
+	struct dma_block_config *blk = &data->dma_blk;
+	int ret;
+
+	/* Drop blocks left over from a previous capture */
+	rp2040_pdm_flush(data);
+
+	data->raw_buf_idx = 0;
+	data->cut_frames = data->mute_chunks;
+
+	/* PIO RX FIFO -> raw_buf[0], 8-bit transfers paced by the SM's RX DREQ */
+	memset(dcfg, 0, sizeof(*dcfg));
+	memset(blk, 0, sizeof(*blk));
+	dcfg->channel_direction = PERIPHERAL_TO_MEMORY;
+	dcfg->dma_slot = RPI_PICO_DMA_DREQ_TO_SLOT(pio_get_dreq(data->pio, data->sm, false));
+	dcfg->source_data_size = 1;
+	dcfg->dest_data_size = 1;
+	dcfg->source_burst_length = 1;
+	dcfg->dest_burst_length = 1;
+	dcfg->block_count = 1;
+	dcfg->head_block = blk;
+	dcfg->dma_callback = rp2040_pdm_dma_cb;
+	dcfg->user_data = data;
+	blk->source_address = (uint32_t)&data->pio->rxf[data->sm];
+	blk->dest_address = (uint32_t)data->raw_buf[0];
+	blk->block_size = RAW_BUFFER_SIZE;
+	blk->source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+	blk->dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+
+	ret = dma_config(hw->dma_dev, hw->dma_channel, dcfg);
+	if (ret < 0) {
+		LOG_ERR("dma_config failed %d", ret);
+		return ret;
+	}
+
+	/* Start the PDM clock from a clean state machine */
+	pio_sm_clear_fifos(data->pio, data->sm);
+	pio_sm_restart(data->pio, data->sm);
+	pio_sm_exec(data->pio, data->sm, pio_encode_jmp(data->pio_offset));
+
+	data->running = true;
+	ret = dma_start(hw->dma_dev, hw->dma_channel);
+	if (ret < 0) {
+		data->running = false;
+		LOG_ERR("dma_start failed %d", ret);
+		return ret;
+	}
+	pio_sm_set_enabled(data->pio, data->sm, true);
+
+	/* Small delay for mic to stabilise */
+	k_sleep(K_MSEC(100));
+
+	return 0;
+}
+
+static void rp2040_pdm_stop(const struct device *dev)
+{
+	const struct rp2040_pdm_config *hw = dev->config;
+	struct rp2040_pdm_data *data = dev->data;
+	struct dma_status stat = {.busy = true};
+
+	data->running = false;
+	pio_sm_set_enabled(data->pio, data->sm, false);
+	dma_stop(hw->dma_dev, hw->dma_channel);
+
+	/* dma_stop() does not wait for the abort to complete */
+	for (int i = 0; i < 1000 && stat.busy; i++) {
+		if (dma_get_status(hw->dma_dev, hw->dma_channel, &stat) < 0) {
+			break;
+		}
+	}
+
+	if (data->cur_block != NULL) {
+		k_mem_slab_free(data->mem_slab, data->cur_block);
+		data->cur_block = NULL;
+	}
 }
 
 static int rp2040_pdm_trigger(const struct device *dev, enum dmic_trigger cmd)
 {
 	struct rp2040_pdm_data *data = dev->data;
 
-	if (!data->configured && cmd == DMIC_TRIGGER_START) {
-		return -EIO;
-	}
-
 	switch (cmd) {
-	case DMIC_TRIGGER_START: {
+	case DMIC_TRIGGER_START:
+		if (!data->configured) {
+			return -EIO;
+		}
 		if (data->running) {
 			return 0;
 		}
-
-		/* Flush the queue */
-		k_msgq_purge(&data->rx_queue);
-
-		data->raw_buf_idx = 0;
-		data->cut_frames = 5; /* mute first 5 PCM blocks at startup */
-
-		/* Set up DMA: PIO RX FIFO to raw_buf[0], 8-bit transfers */
-		dma_channel_config c = dma_channel_get_default_config(data->dma_ch);
-
-		channel_config_set_read_increment(&c, false);
-		channel_config_set_write_increment(&c, true);
-		channel_config_set_dreq(&c, pio_get_dreq(data->pio, data->sm, false));
-		channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
-
-		/* Enable DMA_IRQ_0 for our channel */
-		dma_hw->ints0 = 1u << data->dma_ch; /* clear any pending */
-		dma_channel_set_irq0_enabled(data->dma_ch, true);
-
-		dma_channel_configure(data->dma_ch, &c,
-			data->raw_buf[0],          /* destination */
-			&data->pio->rxf[data->sm], /* source */
-			RAW_BUFFER_SIZE,
-			true);                     /* start immediately */
-
-		irq_enable(DMA_IRQ_0);
-
-		/* Small delay for mic to stabilise */
-		k_sleep(K_MSEC(100));
-
-		data->running = true;
-		break;
-	}
+		return rp2040_pdm_start(dev);
 
 	case DMIC_TRIGGER_STOP:
-		if (!data->running) {
-			return 0;
+		if (data->running) {
+			rp2040_pdm_stop(dev);
 		}
-		irq_disable(DMA_IRQ_0);
-		dma_channel_set_irq0_enabled(data->dma_ch, false);
-		dma_channel_abort(data->dma_ch);
-		pio_sm_set_enabled(data->pio, data->sm, false);
-		data->running = false;
-		break;
+		return 0;
 
 	default:
 		return -EINVAL;
 	}
-
-	return 0;
 }
 
 static int rp2040_pdm_read(const struct device *dev, uint8_t stream,
@@ -559,39 +693,71 @@ static DEVICE_API(dmic, rp2040_pdm_ops) = {
 
 static int rp2040_pdm_init(const struct device *dev)
 {
+	const struct rp2040_pdm_config *hw = dev->config;
 	struct rp2040_pdm_data *data = dev->data;
+	int ret;
 
-	/* Initialise the PCM block message queue */
+	if (!device_is_ready(hw->piodev) || !device_is_ready(hw->dma_dev) ||
+	    !device_is_ready(hw->clk_dev)) {
+		return -ENODEV;
+	}
+
+	ret = pinctrl_apply_state(hw->pcfg, PINCTRL_STATE_DEFAULT);
+	if (ret < 0) {
+		return ret;
+	}
+
+	data->dev = dev;
+	data->pio = pio_rpi_pico_get_pio(hw->piodev);
+
+	if (!pio_can_add_program(data->pio, RPI_PICO_PIO_GET_PROGRAM(pdm_pio))) {
+		return -EBUSY;
+	}
+
+	ret = pio_rpi_pico_allocate_sm(hw->piodev, &data->sm);
+	if (ret < 0) {
+		return ret;
+	}
+
+	data->pio_offset = pio_add_program(data->pio, RPI_PICO_PIO_GET_PROGRAM(pdm_pio));
+
 	k_msgq_init(&data->rx_queue, (char *)data->rx_queue_buf,
 		    sizeof(void *), QUEUE_DEPTH);
 
 	data->configured = false;
 	data->running    = false;
-
-	/* Connect DMA_IRQ_0 to our ISR.  The IRQ is left disabled here;
-	 * rp2040_pdm_trigger(START) enables it.
-	 */
-	IRQ_CONNECT(DMA_IRQ_0, 3,
-		    rp2040_pdm_dma_isr, DEVICE_DT_INST_GET(0), 0);
+	data->cur_block  = NULL;
 
 	return 0;
 }
 
 /* --- DT instance macro ------------------------------------------------------ */
 
-#define RP2040_PDM_INIT(inst)                                           \
-	static struct rp2040_pdm_data rp2040_pdm_data_##inst;           \
-	static const struct rp2040_pdm_config rp2040_pdm_cfg_##inst = { \
-		.clk_pin = DT_INST_PROP(inst, clk_pin),                 \
-		.din_pin = DT_INST_PROP(inst, din_pin),                 \
-		.pio_num = DT_INST_PROP(inst, pio_num),                 \
-		.gain    = DT_INST_PROP(inst, gain),                    \
-	};                                                               \
-	DEVICE_DT_INST_DEFINE(inst, rp2040_pdm_init, NULL,               \
-			      &rp2040_pdm_data_##inst,                   \
-			      &rp2040_pdm_cfg_##inst,                    \
-			      POST_KERNEL,                               \
-			      CONFIG_AUDIO_DMIC_INIT_PRIORITY,           \
+#define RP2040_PDM_INIT(inst)                                                         \
+	BUILD_ASSERT(DT_INST_PROP(inst, gain) > 0 &&                                   \
+		     DT_INST_PROP(inst, gain) <= UINT16_MAX,                            \
+		     "gain must be in 1..65535");                                       \
+	PINCTRL_DT_INST_DEFINE(inst);                                                  \
+	static struct rp2040_pdm_data rp2040_pdm_data_##inst;                          \
+	static const struct rp2040_pdm_config rp2040_pdm_cfg_##inst = {                \
+		.piodev = DEVICE_DT_GET(DT_INST_PARENT(inst)),                         \
+		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(inst),                          \
+		.clk_dev = DEVICE_DT_GET(DT_INST_CLOCKS_CTLR(inst)),                   \
+		.clk_id = (clock_control_subsys_t)DT_INST_PHA_BY_IDX(inst, clocks, 0,  \
+								      clk_id),          \
+		.dma_dev = DEVICE_DT_GET(DT_INST_DMAS_CTLR_BY_NAME(inst, rx)),         \
+		.dma_channel = DT_INST_DMAS_CELL_BY_NAME(inst, rx, channel),           \
+		.clk_pin = DT_INST_RPI_PICO_PIO_PIN_BY_NAME(inst, default, 0,          \
+							    clk_gpio, 0),               \
+		.din_pin = DT_INST_RPI_PICO_PIO_PIN_BY_NAME(inst, default, 0,          \
+							    din_gpio, 0),               \
+		.gain = DT_INST_PROP(inst, gain),                                      \
+	};                                                                             \
+	DEVICE_DT_INST_DEFINE(inst, rp2040_pdm_init, NULL,                             \
+			      &rp2040_pdm_data_##inst,                                 \
+			      &rp2040_pdm_cfg_##inst,                                  \
+			      POST_KERNEL,                                             \
+			      CONFIG_AUDIO_DMIC_INIT_PRIORITY,                         \
 			      &rp2040_pdm_ops);
 
 DT_INST_FOREACH_STATUS_OKAY(RP2040_PDM_INIT)

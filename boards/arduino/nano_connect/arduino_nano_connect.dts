@@ -30,18 +30,7 @@
 		led0 = &led0;
 		rtc = &rtc;
 		watchdog0 = &wdt0;
-	};
-
-	/*
-	 * RP2040 PIO-based PDM microphone (MP34DT06JTR)
-	 * CLK -> GPIO23 (D23), DIN -> GPIO22 (D22)
-	 */
-	dmic_dev: pdm_pio {
-		compatible = "raspberrypi,rp2040-pdm";
-		clk-pin = <23>;
-		din-pin = <22>;
-		pio-num = <0>;
-		gain = <16>;
+		dmic0 = &dmic_dev;
 	};
 
 	leds {
@@ -200,6 +189,24 @@ zephyr_udc0: &usbd {
 
 &vreg {
 	status = "okay";
+};
+
+&dma {
+	status = "okay";
+};
+
+&pio0 {
+	status = "okay";
+
+	dmic_dev: pdm {
+		compatible = "raspberrypi,rp2040-pdm";
+		pinctrl-0 = <&pdm_default>;
+		pinctrl-names = "default";
+		clocks = <&clocks RPI_PICO_CLKID_CLK_SYS>;
+		dmas = <&dma 0 0 0>;
+		dma-names = "rx";
+		status = "okay";
+	};
 };
 
 /* Aliases for Arduino compatibility */
